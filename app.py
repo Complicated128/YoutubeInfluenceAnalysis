@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import tempfile
+import sys
 from pathlib import Path
-
 from pyspark.sql import SparkSession
 
 from analysis import compare_influence_to_views, top_k_by_pagerank
@@ -20,6 +21,34 @@ from graph_builder import build_graph_inputs
 from pagerank_engine import run_pagerank
 
 
+def _parquet_output_exists(path: Path) -> bool:
+	"""Check that Spark wrote a parquet directory with at least one visible file."""
+	return path.exists() and any(item.is_file() and not item.name.startswith(".") for item in path.iterdir())
+
+
+def print_processing_summary(summary: dict[str, int | bool | str]) -> None:
+	"""Print only the statistics used to judge whether processing succeeded."""
+	print("Processing summary")
+	print(f"status: {'success' if summary['success'] else 'failed'}")
+	print("success criteria: all counts are greater than zero and every expected parquet output directory exists")
+	for key in [
+		"raw_videos_rows",
+		"raw_edges_rows",
+		"cleaned_videos_rows",
+		"cleaned_edges_rows",
+		"graph_vertices_rows",
+		"graph_edges_rows",
+		"pagerank_rows",
+		"top_k_rows",
+	]:
+		print(f"{key}: {summary[key]}")
+	print(f"output_dir: {summary['output_dir']}")
+	print(f"videos_output_written: {summary['videos_output_written']}")
+	print(f"edges_output_written: {summary['edges_output_written']}")
+	print(f"pagerank_output_written: {summary['pagerank_output_written']}")
+	print(f"top_k_output_written: {summary['top_k_output_written']}")
+
+
 def parse_args() -> argparse.Namespace:
 	"""Define CLI arguments for the full pipeline run."""
 	parser = argparse.ArgumentParser(description="YouTube influence analysis with PageRank")
@@ -27,7 +56,7 @@ def parse_args() -> argparse.Namespace:
 	parser.add_argument("--edges", help="Path to the raw related-video edges dataset")
 	parser.add_argument("--metadata-format", choices=["csv", "json", "parquet"], help="Optional explicit metadata format")
 	parser.add_argument("--edges-format", choices=["csv", "json", "parquet"], help="Optional explicit edges format")
-	parser.add_argument("--output-dir", default="data/processed", help="Directory for processed outputs")
+	parser.add_argument("--output-dir", default="processed", help="Directory for processed outputs")
 	parser.add_argument("--top-k", type=int, default=10, help="Number of top videos to display")
 	parser.add_argument("--damping", type=float, default=0.85, help="PageRank damping factor")
 	parser.add_argument("--max-iter", type=int, default=20, help="Maximum PageRank iterations")
@@ -39,12 +68,23 @@ def parse_args() -> argparse.Namespace:
 
 def create_spark_session() -> SparkSession:
 	"""Create a local Spark session and configure checkpointing for iterative jobs."""
+	os.environ.setdefault("SPARK_LOCAL_IP", "127.0.0.1")
+	os.environ["PYSPARK_DRIVER_PYTHON"] = os.environ.get("PYSPARK_DRIVER_PYTHON", sys.executable)
+	os.environ["PYSPARK_PYTHON"] = os.environ.get("PYSPARK_PYTHON", sys.executable)
 	spark = (
 		SparkSession.builder.appName("YouTubeInfluenceAnalysis")
 		.master("local[*]")
-		.config("spark.sql.shuffle.partitions", "4")
+		.config("spark.driver.host", "127.0.0.1")
+		.config("spark.driver.bindAddress", "127.0.0.1")
+		.config("spark.driver.memory", "4g")
+		.config("spark.executor.memory", "4g")
+		.config("spark.executorEnv.PYSPARK_PYTHON", os.environ["PYSPARK_PYTHON"])
+		.config("spark.sql.execution.arrow.pyspark.enabled", "false")
+		.config("spark.sql.adaptive.enabled", "false")
+		.config("spark.sql.shuffle.partitions", "32")
 		.getOrCreate()
 	)
+	spark.sparkContext.setLogLevel("ERROR")
 	# The custom PageRank implementation is iterative; checkpointing limits plan lineage growth.
 	spark.sparkContext.setCheckpointDir(tempfile.mkdtemp(prefix="youtube-pagerank-checkpoints-"))
 	return spark
@@ -72,8 +112,10 @@ def main() -> None:
 			raw_videos = build_sample_videos(spark)
 			raw_edges = build_sample_edges(spark)
 		else:
-			raw_videos = load_raw_dataset(spark, args.metadata, args.metadata_format)
-			raw_edges = load_raw_dataset(spark, args.edges, args.edges_format)
+			# Skip log.txt files when loading data directories (they are diagnostic only)
+			exclude_logs = "log.txt"
+			raw_videos = load_raw_dataset(spark, args.metadata, args.metadata_format, exclude_pattern=exclude_logs)
+			raw_edges = load_raw_dataset(spark, args.edges, args.edges_format, exclude_pattern=exclude_logs)
 
 		# Normalize source schemas before graph processing.
 		videos = preprocess_videos(raw_videos)
@@ -92,10 +134,49 @@ def main() -> None:
 		write_parquet(ranks, output_dir / "pagerank.parquet")
 		write_parquet(top_k, output_dir / "top_k.parquet")
 
-		print("Top videos by PageRank")
-		top_k.show(config.top_k, truncate=False)
-		print("Influence vs views summary")
-		ranked_videos.select("id", "views", "pagerank", "page_rank_position", "view_position").show(config.top_k, truncate=False)
+		raw_videos_rows = raw_videos.count()
+		raw_edges_rows = raw_edges.count()
+		videos_rows = videos.count()
+		edges_rows = edges.count()
+		graph_vertices_rows = graph.vertices.count()
+		graph_edges_rows = graph.edges.count()
+		ranks_rows = ranks.count()
+		top_k_rows = top_k.count()
+		videos_output_written = _parquet_output_exists(output_dir / "videos.parquet")
+		edges_output_written = _parquet_output_exists(output_dir / "edges.parquet")
+		pagerank_output_written = _parquet_output_exists(output_dir / "pagerank.parquet")
+		top_k_output_written = _parquet_output_exists(output_dir / "top_k.parquet")
+		print_processing_summary(
+			{
+				"success": (
+					raw_videos_rows > 0
+					and raw_edges_rows > 0
+					and videos_rows > 0
+					and edges_rows > 0
+					and graph_vertices_rows > 0
+					and graph_edges_rows > 0
+					and ranks_rows > 0
+					and top_k_rows > 0
+					and videos_output_written
+					and edges_output_written
+					and pagerank_output_written
+					and top_k_output_written
+				),
+				"raw_videos_rows": raw_videos_rows,
+				"raw_edges_rows": raw_edges_rows,
+				"cleaned_videos_rows": videos_rows,
+				"cleaned_edges_rows": edges_rows,
+				"graph_vertices_rows": graph_vertices_rows,
+				"graph_edges_rows": graph_edges_rows,
+				"pagerank_rows": ranks_rows,
+				"top_k_rows": top_k_rows,
+				"output_dir": str(output_dir),
+				"videos_output_written": videos_output_written,
+				"edges_output_written": edges_output_written,
+				"pagerank_output_written": pagerank_output_written,
+				"top_k_output_written": top_k_output_written,
+			}
+		)
 	finally:
 		spark.stop()
 

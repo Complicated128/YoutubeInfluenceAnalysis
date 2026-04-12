@@ -70,7 +70,6 @@ def _run_custom_pagerank(spark: SparkSession, vertices: DataFrame, edges: DataFr
             .fillna(0.0, subset=["incoming_rank"])
             .withColumn("pagerank", base_rank + damping * (F.col("incoming_rank") + F.lit(dangling_mass / vertex_count)))
             .select("id", "pagerank")
-            .cache()
         )
 
         # Measure max rank change to support convergence stopping.
@@ -84,7 +83,7 @@ def _run_custom_pagerank(spark: SparkSession, vertices: DataFrame, edges: DataFr
 
         ranks.unpersist()
         # Materialize each iteration to prevent Spark plan lineage from exploding.
-        ranks = updated.localCheckpoint(eager=True)
+        ranks = updated.checkpoint(eager=True)
         if delta is not None and delta < config.tolerance:
             break
 

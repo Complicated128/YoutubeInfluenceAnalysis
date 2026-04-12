@@ -24,6 +24,12 @@ def _standardize_videos(df: DataFrame) -> DataFrame:
     views_column = _first_existing_column(df.columns, ["views", "view_count", "viewcount"])
     category_column = _first_existing_column(df.columns, ["category", "video_category"])
 
+    if id_column is None and "_c0" in df.columns:
+        # Raw YouTube format fallback: _c0=id, _c3=category, _c5=views
+        id_column = "_c0"
+        views_column = "_c5" if "_c5" in df.columns else views_column
+        category_column = "_c3" if "_c3" in df.columns else category_column
+
     if id_column is None:
         raise ValueError("Video dataset must contain an ID column")
 
@@ -46,6 +52,25 @@ def _standardize_edges(df: DataFrame) -> DataFrame:
     src_column = _first_existing_column(df.columns, ["src", "source", "video_id", "from"])
     dst_column = _first_existing_column(df.columns, ["dst", "dest", "destination", "related_video_id", "to"])
 
+    if (src_column is None or dst_column is None) and "_c0" in df.columns:
+        # Raw YouTube format fallback: _c0 is source id, related ids start at _c9.
+        related_columns = [
+            column
+            for column in df.columns
+            if column.startswith("_c") and column[2:].isdigit() and int(column[2:]) >= 9
+        ]
+        if not related_columns:
+            raise ValueError("Raw edge dataset does not contain related video columns")
+
+        exploded = df.select(
+            F.col("_c0").cast(T.StringType()).alias("src"),
+            F.explode(F.array(*[F.col(column).cast(T.StringType()) for column in related_columns])).alias("dst"),
+        )
+        return (
+            exploded.where(F.col("src").isNotNull() & F.col("dst").isNotNull() & (F.col("src") != F.col("dst")))
+            .dropDuplicates(["src", "dst"])
+        )
+
     if src_column is None or dst_column is None:
         raise ValueError("Edge dataset must contain source and destination columns")
 
@@ -67,8 +92,30 @@ def preprocess_edges(df: DataFrame) -> DataFrame:
     return _standardize_edges(df).cache()
 
 
-def load_raw_dataset(spark: SparkSession, path: str, format_hint: str | None = None) -> DataFrame:
-    """Load raw data from csv/json/parquet with automatic format detection."""
+def _resolve_input_files(path: Path, exclude_filename: str | None = None) -> list[str]:
+    """Resolve file inputs for Spark readers, optionally excluding one filename."""
+    if path.is_file():
+        return [str(path)]
+    if not path.exists():
+        raise FileNotFoundError(f"Input path does not exist: {path}")
+
+    files = sorted(
+        item for item in path.iterdir() if item.is_file() and (exclude_filename is None or item.name != exclude_filename)
+    )
+    if not files:
+        raise ValueError(f"No readable input files found in: {path}")
+    return [str(item) for item in files]
+
+
+def load_raw_dataset(spark: SparkSession, path: str, format_hint: str | None = None, exclude_pattern: str | None = None) -> DataFrame:
+    """Load raw data from csv/json/parquet with automatic format detection.
+
+    Args:
+        spark: SparkSession instance
+        path: Path to file or directory to load
+        format_hint: Optional format ('csv', 'json', 'parquet'); auto-detected if omitted
+        exclude_pattern: Optional regex pattern for files to exclude (e.g., 'log\\.txt' to skip log files)
+    """
     input_path = Path(path)
     file_format = format_hint
     if file_format is None:
@@ -81,37 +128,72 @@ def load_raw_dataset(spark: SparkSession, path: str, format_hint: str | None = N
             file_format = "csv"
 
     reader = spark.read
+    input_files = _resolve_input_files(input_path, exclude_filename=exclude_pattern)
     if file_format == "csv":
-        return reader.option("header", True).option("inferSchema", True).csv(path)
+        raw_txt_mode = all(Path(file).suffix.lower() == ".txt" for file in input_files)
+        if raw_txt_mode:
+            return reader.option("header", False).option("sep", "\t").option("inferSchema", False).csv(input_files)
+        return reader.option("header", True).option("inferSchema", True).csv(input_files)
     if file_format == "json":
-        return reader.json(path)
+        return reader.json(input_files)
     if file_format == "parquet":
-        return reader.parquet(path)
+        return reader.parquet(input_files)
     raise ValueError(f"Unsupported dataset format: {file_format}")
 
 
 def build_sample_videos(spark: SparkSession) -> DataFrame:
-    """Build a tiny metadata dataset for local smoke testing."""
+    """Build a small metadata dataset that resembles the crawl's value patterns."""
     rows = [
-        ("v1", 1000, "music"),
-        ("v2", 2500, "music"),
-        ("v3", 700, "education"),
-        ("v4", 1800, "education"),
-        ("v5", 4200, "sports"),
+        ("dMH0bHeiRNg", 42513417, "Music"),
+        ("0XxI-hvPRRA", 20282464, "Entertainment"),
+        ("1dmVU08zVpA", 16087899, "Sports"),
+        ("RB-wUgnyGv0", 15712924, "UNA"),
+        ("QjA5faZF1A8", 15256922, "Comedy"),
+        ("pv5zWaTEVkI", 11672017, "Music"),
+        ("vr3x_RRJdd4", 10786529, "Sports"),
+        ("lsO6D1rwrKc", 10334975, "Film & Animation"),
+        ("5P6UU6m3cqk", 10107491, "Entertainment"),
+        ("8bbTtPL1jRs", 9579911, "Autos & Vehicles"),
+        ("_BuRwH59oAo", 9566609, "Comedy"),
+        ("aRNzWyD7C9o", 8825788, "UNA"),
+        ("ixsZy2425eY", 7456875, "Sports"),
+        ("RUCZJVJ_M8o", 6952767, "Music"),
+        ("nypYVhnGbcQ", 61824, "Sports"),
+        ("9nbeqmXEbj8", 2073, "Autos & Vehicles"),
+        ("22uYDgZXoJQ", 302, "Entertainment"),
+        ("Sv-Z-tCoORk", 7170, "Sports"),
     ]
     return spark.createDataFrame(rows, schema=["id", "views", "category"])
 
 
 def build_sample_edges(spark: SparkSession) -> DataFrame:
-    """Build a tiny directed graph for local smoke testing."""
+    """Build a compact directed graph with hub, chain, and dangling behaviors."""
     rows = [
-        ("v1", "v2"),
-        ("v1", "v3"),
-        ("v2", "v3"),
-        ("v2", "v4"),
-        ("v3", "v4"),
-        ("v4", "v5"),
-        ("v5", "v2"),
+        ("dMH0bHeiRNg", "0XxI-hvPRRA"),
+        ("dMH0bHeiRNg", "1dmVU08zVpA"),
+        ("dMH0bHeiRNg", "QjA5faZF1A8"),
+        ("0XxI-hvPRRA", "dMH0bHeiRNg"),
+        ("0XxI-hvPRRA", "pv5zWaTEVkI"),
+        ("1dmVU08zVpA", "vr3x_RRJdd4"),
+        ("1dmVU08zVpA", "lsO6D1rwrKc"),
+        ("RB-wUgnyGv0", "QjA5faZF1A8"),
+        ("RB-wUgnyGv0", "5P6UU6m3cqk"),
+        ("QjA5faZF1A8", "_BuRwH59oAo"),
+        ("pv5zWaTEVkI", "dMH0bHeiRNg"),
+        ("pv5zWaTEVkI", "5P6UU6m3cqk"),
+        ("vr3x_RRJdd4", "dMH0bHeiRNg"),
+        ("lsO6D1rwrKc", "5P6UU6m3cqk"),
+        ("5P6UU6m3cqk", "8bbTtPL1jRs"),
+        ("8bbTtPL1jRs", "_BuRwH59oAo"),
+        ("_BuRwH59oAo", "RUCZJVJ_M8o"),
+        ("aRNzWyD7C9o", "RUCZJVJ_M8o"),
+        ("ixsZy2425eY", "dMH0bHeiRNg"),
+        ("RUCZJVJ_M8o", "0XxI-hvPRRA"),
+        ("nypYVhnGbcQ", "Sv-Z-tCoORk"),
+        ("nypYVhnGbcQ", "9nbeqmXEbj8"),
+        ("Sv-Z-tCoORk", "22uYDgZXoJQ"),
+        ("9nbeqmXEbj8", "22uYDgZXoJQ"),
+        ("22uYDgZXoJQ", "dMH0bHeiRNg"),
     ]
     return spark.createDataFrame(rows, schema=["src", "dst"])
 

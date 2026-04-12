@@ -6,7 +6,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class PipelineConfig:
     """Central runtime settings for preprocessing, ranking, and reporting."""
-    output_dir: str = "data/processed"
+    output_dir: str = "processed"
     top_k: int = 10
     damping: float = 0.85
     max_iter: int = 20

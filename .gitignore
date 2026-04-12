@@ -30,3 +30,9 @@ htmlcov/
 
 # Logs
 *.log
+
+# Processed outputs
+processed/
+
+# Large raw artifact kept local only
+data/0222/4.txt
