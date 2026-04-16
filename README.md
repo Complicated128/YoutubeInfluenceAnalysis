@@ -9,6 +9,51 @@ This project models the YouTube dataset as a directed graph and applies the Page
 
 ---
 
+## ❓ Problem
+View count measures popularity, but it does not always measure network influence.
+
+In a related-video graph, a video can become influential by being connected to other important videos, even when its own views are moderate.
+
+The problem addressed in this project is:
+- How do we identify truly influential YouTube videos from graph structure, not just raw view totals?
+
+---
+
+## 🧪 Method
+We use a graph analytics pipeline in PySpark:
+- Parse raw YouTube files into clean video and edge tables
+- Build a directed graph where each edge is `src -> dst` (video to related video)
+- Run PageRank to estimate structural influence
+- Compare PageRank ranking against views ranking
+- Extract top-k influential videos and summarize by category and degree statistics
+
+---
+
+## ⚙️ Algorithm
+Primary algorithm: PageRank on a directed graph.
+
+Current implementation supports two modes:
+- GraphFrames PageRank (library-based)
+- Custom iterative Spark implementation (default fallback)
+
+Custom PageRank logic:
+1. Initialize each node rank to `1 / N`
+2. Compute out-degree for each source node
+3. For each iteration:
+  - Distribute each node's rank across outgoing edges
+  - Sum incoming contributions for each destination
+  - Redistribute dangling-node mass uniformly
+  - Apply damping update:
+
+$$PR(v)=\frac{1-d}{N}+d\cdot(\text{incoming}(v)+\frac{\text{dangling mass}}{N})$$
+
+4. Stop when max rank delta is below tolerance or max iterations is reached
+
+Top-k meaning:
+- Sort videos by PageRank descending and keep the first `k` rows.
+
+---
+
 ## 🎯 Objectives
 - Build a directed graph from YouTube data
 - Compute influence using PageRank in PySpark
@@ -76,3 +121,4 @@ Option B: Custom Implementation
 
 ```python
 top_k = ranks.orderBy("pagerank", ascending=False).limit(k)
+```
