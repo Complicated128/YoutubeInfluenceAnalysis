@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
@@ -35,3 +37,50 @@ def summarize_rank_correlation(ranked_videos: DataFrame) -> DataFrame:
         F.corr("pagerank", "views").alias("pearson_rank_to_views"),
         F.corr("page_rank_position", "view_position").alias("spearman_proxy"),
     )
+
+
+def plot_pagerank_vs_views(top_videos: DataFrame, output_path: Path) -> None:
+    """Save a scatter plot comparing PageRank and views for the selected videos."""
+    pdf = (
+        top_videos.select("id", "views", "pagerank")
+        .orderBy(F.col("pagerank").desc(), F.col("views").desc(), F.col("id"))
+        .toPandas()
+    )
+    if pdf.empty:
+        return
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    max_rank = float(pdf["pagerank"].max()) if not pdf["pagerank"].empty else 0.0
+    sizes = 120 if max_rank <= 0 else 120 + (pdf["pagerank"] / max_rank) * 380
+
+    figure, axis = plt.subplots(figsize=(10, 7))
+    axis.scatter(
+        pdf["views"],
+        pdf["pagerank"],
+        s=sizes,
+        alpha=0.8,
+        color="#0f766e",
+        edgecolors="white",
+        linewidths=0.8,
+    )
+
+    for row in pdf.itertuples(index=False):
+        axis.annotate(
+            row.id,
+            (row.views, row.pagerank),
+            textcoords="offset points",
+            xytext=(6, 6),
+            fontsize=8,
+        )
+
+    axis.set_title("PageRank vs Views for Top Videos")
+    axis.set_xlabel("Views")
+    axis.set_ylabel("PageRank")
+    axis.grid(True, linestyle="--", alpha=0.3)
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=200)
+    plt.close(figure)

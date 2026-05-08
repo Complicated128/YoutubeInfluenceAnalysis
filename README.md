@@ -19,38 +19,165 @@ The problem addressed in this project is:
 
 ---
 
-## 🧪 Method
-We use a graph analytics pipeline in PySpark:
-- Parse raw YouTube files into clean video and edge tables
-- Build a directed graph where each edge is `src -> dst` (video to related video)
-- Run PageRank to estimate structural influence
-- Compare PageRank ranking against views ranking
-- Extract top-k influential videos and summarize by category and degree statistics
+## 🚀 Quick Start / How to Run
+
+### Prerequisites
+- Python 3.8+
+- PySpark 3.5.0+
+- pandas, matplotlib
+
+### Installation
+
+1. **Clone or navigate to the project directory:**
+  ```bash
+  cd YoutubeInfluenceAnalysis
+  ```
+
+2. **Install dependencies:**
+  ```bash
+  pip install -r requirements.txt
+  ```
+
+3. **Open the notebook:**
+   ```bash
+   jupyter notebook all_data.ipynb
+   ```
+
+   The notebook automatically discovers the repository root, so it can be run from a fresh clone without editing any paths.
+
+4. **(Optional) Install GraphFrames for optimized PageRank:**
+  ```bash
+  pip install graphframes
+  ```
+
+### Notebook Workflow
+
+If you only want to reproduce the figures and tables, the fastest path is:
+
+1. Install the dependencies with `pip install -r requirements.txt`.
+2. Open `all_data.ipynb` from the repository root.
+3. Run the cells from top to bottom.
+
+The notebook writes the processed parquet files and the PageRank-vs-views plot into `processed/`.
+
+### Running the Pipeline
+
+#### Option 1: Run with Sample Data (Quickest)
+For testing and demonstration without external datasets:
+
+```bash
+python app.py --sample-data
+```
+
+This will:
+- Generate an in-memory sample video network
+- Run PageRank computation
+- Output results to `processed/` directory
+- Display top-10 influential videos by default
+
+#### Option 2: Run with Your Own Data
+Provide paths to your metadata and edges datasets:
+
+```bash
+python app.py --metadata /path/to/metadata.csv --edges /path/to/edges.csv
+```
+
+**Supported formats:** CSV, JSON, Parquet
+
+#### Option 3: Advanced Configuration
+Customize PageRank parameters and behavior:
+
+```bash
+python app.py \
+  --metadata /path/to/metadata.csv \
+  --edges /path/to/edges.csv \
+  --output-dir results \
+  --top-k 50 \
+  --comparison-k 20 \
+  --damping 0.85 \
+  --max-iter 30 \
+  --tolerance 1e-6 \
+  --use-graphframes
+```
+
+**Parameter Guide:**
+- `--metadata`: Path to video metadata file (IDs, views, categories)
+- `--edges`: Path to related-video edges file (source → destination links)
+- `--output-dir`: Directory to store processed outputs (default: `processed/`)
+- `--top-k`: Number of top influential videos to extract (default: 10)
+- `--comparison-k`: Number of top PageRank videos to compare against views and plot (default: 20)
+- `--damping`: PageRank damping factor 0.0-1.0 (default: 0.85)
+- `--max-iter`: Maximum PageRank iterations (default: 20)
+- `--tolerance`: Convergence threshold for custom PageRank (default: 1e-6)
+- `--use-graphframes`: Use GraphFrames implementation if available
+- `--sample-data`: Run against built-in sample data
+
+### Output Files
+
+After running, the `processed/` directory (or custom `--output-dir`) contains:
+
+- **videos.parquet** — Preprocessed video metadata
+- **edges.parquet** — Cleaned related-video links
+- **pagerank.parquet** — Full PageRank scores for all videos
+- **top_k.parquet** — Top-k influential videos with metadata
+- **pagerank_vs_views_top20.parquet** — Comparison of PageRank vs views for the top comparison set
+- **pagerank_vs_views_top20.png** — Scatter plot of PageRank vs views for the top 20 videos
+
+On Windows, the pipeline uses a `pyarrow` fallback for local parquet writes so you do not need to configure `HADOOP_HOME` or `winutils.exe` for the standard workflow.
 
 ---
 
+## 🧪 Method
+
+
+The core algorithm computes structural importance on a directed graph using PageRank, which models the probability of randomly "surfing" from one video to another via related-video links.
 ## ⚙️ Algorithm
-Primary algorithm: PageRank on a directed graph.
 
-Current implementation supports two modes:
-- GraphFrames PageRank (library-based)
-- Custom iterative Spark implementation (default fallback)
+### PageRank Formulation
+- $d$ = damping factor (typically 0.85), representing probability of following a link
+- $N$ = total number of nodes (videos)
+- $\text{in}(v)$ = set of videos linking to $v$
+- $|out(u)|$ = out-degree (number of outgoing links from $u$)
 
-Custom PageRank logic:
-1. Initialize each node rank to `1 / N`
-2. Compute out-degree for each source node
-3. For each iteration:
-  - Distribute each node's rank across outgoing edges
-  - Sum incoming contributions for each destination
-  - Redistribute dangling-node mass uniformly
-  - Apply damping update:
+**With Dangling Node Handling:**
 
-$$PR(v)=\frac{1-d}{N}+d\cdot(\text{incoming}(v)+\frac{\text{dangling mass}}{N})$$
+$$PR(v)=\frac{1-d}{N}+d\cdot(\text{incoming}(v)+\frac{\text{dangling\_mass}}{N})$$
 
-4. Stop when max rank delta is below tolerance or max iterations is reached
+Where `dangling_mass` is the total rank from nodes with no outgoing edges, redistributed uniformly.
 
-Top-k meaning:
-- Sort videos by PageRank descending and keep the first `k` rows.
+### Implementation Approaches
+
+**Option A: GraphFrames (Recommended for large graphs)**
+- Uses highly optimized Spark GraphFrame library
+- Built-in convergence handling and fault tolerance
+- Faster on distributed clusters
+- Requires: `pip install graphframes`
+- Enable with: `--use-graphframes`
+
+**Option B: Custom Iterative Implementation (Default)**
+- Pure PySpark implementation (no external dependencies)
+- Iterative approach:
+  1. Initialize: $PR(v) = 1/N$ for all $v$
+  2. For each iteration $i$:
+     - Compute out-degree for each source node
+     - Distribute ranks across outgoing edges
+     - Aggregate incoming contributions
+     - Apply damping update with dangling-node redistribution
+     - Checkpoint graph lineage to prevent memory issues
+  3. Convergence: Stop when max rank delta $< \epsilon$ (tolerance) or max iterations reached
+
+**Top-k Extraction:**
+
+After convergence, videos are ranked by PageRank (descending) and top-k are selected:
+
+```python
+top_k = ranks.orderBy("pagerank", ascending=False) \
+    .orderBy("views", ascending=False) \
+    .orderBy("id") \
+    .limit(k)
+```
+
+Tie-breaking uses views and ID for deterministic ordering.
 
 ---
 
@@ -69,9 +196,38 @@ The dataset includes:
 - Video metadata (views, category, etc.)
 - Related-video links (graph edges)
 
+
+| File | Purpose |
+|------|---------|
+| `app.py` | CLI entry point; orchestrates pipeline |
+| `data_preprocessing.py` | Raw data loading and schema normalization |
+| `graph_builder.py` | Graph construction from video & edge data |
+| `pagerank_engine.py` | PageRank computation (GraphFrames or custom) |
+| `analysis.py` | Influence analysis and ranking |
+| `config.py` | Configuration dataclass for pipeline parameters |
+
 ---
 
-## 🛠️ Tasks Breakdown
+## 🔑 Key Concepts
+
+### Influence vs. Popularity
+- **Popularity**: Measured by view count (raw metric)
+- **Influence**: Measured by PageRank score (structural importance in graph)  
+- **Position Gap**: Difference in rankings indicates divergence between popularity and influence
+
+### Damping Factor (d = 0.85)
+- Represents probability of following a link vs. random jump
+- Lower damping → more random behavior, faster convergence
+- Higher damping → more directed influence, slower convergence
+
+### Dangling Nodes
+- Videos with no outgoing related-video links
+- Their accumulated rank is redistributed uniformly to all nodes
+- Critical for accurate convergence in sparse graphs
+
+---
+
+## 🛠️ Implementation Details (Tasks Breakdown)
 
 ### 1. Data Preprocessing
 - Parse raw dataset files using Python

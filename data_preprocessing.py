@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import shutil
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -200,4 +202,16 @@ def build_sample_edges(spark: SparkSession) -> DataFrame:
 
 def write_parquet(df: DataFrame, path: Path) -> None:
     """Write a DataFrame to parquet, replacing any existing output."""
-    df.write.mode("overwrite").parquet(str(path))
+    if os.name != "nt":
+        df.write.mode("overwrite").parquet(str(path))
+        return
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True, exist_ok=True)
+    pdf = df.toPandas()
+    table = pa.Table.from_pandas(pdf, preserve_index=False)
+    pq.write_table(table, path / "part-00000.parquet")

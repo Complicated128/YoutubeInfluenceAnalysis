@@ -83,7 +83,7 @@ def _run_custom_pagerank(spark: SparkSession, vertices: DataFrame, edges: DataFr
 
         ranks.unpersist()
         # Materialize each iteration to prevent Spark plan lineage from exploding.
-        ranks = updated.checkpoint(eager=True)
+        ranks = updated.localCheckpoint(eager=True)
         if delta is not None and delta < config.tolerance:
             break
 
